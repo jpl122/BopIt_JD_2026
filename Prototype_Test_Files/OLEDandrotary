@@ -1,0 +1,57 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+constexpr int SDA_PIN = 8;
+constexpr int SCL_PIN = 9;
+constexpr int SPIN_PIN = 5;
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+bool oledReady = false;
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  const uint8_t addresses[] = {0x3C, 0x3D};
+  for (uint8_t address : addresses) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) {
+      oledReady = oled.begin(SSD1306_SWITCHCAPVCC, address, false, false);
+      if (oledReady) {
+        oled.setTextColor(SSD1306_WHITE);
+        break;
+      }
+    }
+  }
+
+  if (!oledReady) {
+    Serial.println("OLED unavailable. Rotary readings will appear here.");
+  }
+}
+
+void loop() {
+  int reading = analogRead(SPIN_PIN);
+  Serial.printf("SPIN: %d\n", reading);
+
+  if (oledReady) {
+    int barWidth = map(reading, 0, 4095, 0, 124);
+
+    oled.clearDisplay();
+    oled.setTextSize(2);
+    oled.setCursor(0, 0);
+    oled.print("SPIN IT");
+
+    oled.setTextSize(1);
+    oled.setCursor(0, 26);
+    oled.print("Knob ADC: ");
+    oled.print(reading);
+
+    oled.drawRect(0, 42, 128, 16, SSD1306_WHITE);
+    oled.fillRect(2, 44, barWidth, 12, SSD1306_WHITE);
+    oled.display();
+  }
+
+  delay(100);
+}
