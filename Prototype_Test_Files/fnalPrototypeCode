@@ -1,0 +1,243 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <esp_random.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_MPR121.h>
+#include <DFRobotDFPlayerMini.h>
+
+// ESP32-S3 wiring
+constexpr int SLIDE_PIN = 4;
+constexpr int SPIN_PIN  = 5;
+constexpr int START_PIN = 6;
+constexpr int SDA_PIN   = 8;
+constexpr int SCL_PIN   = 9;
+constexpr int AUDIO_RX  = 10;
+constexpr int AUDIO_TX  = 11;
+
+// Movement thresholds in raw 12-bit ADC counts.
+// Adjust independently after testing the mounted controls.
+constexpr int SLIDE_THRESHOLD = 200;
+constexpr int SPIN_THRESHOLD  = 200;
+
+// Tracks in the microSD card's /mp3 folder.
+// Tracks 1 through 12 are the notes for electrodes E0 through E11.
+constexpr int TAP_TRACK       = 13;
+constexpr int SPIN_TRACK      = 14;
+constexpr int SLIDE_TRACK     = 15;
+constexpr int CORRECT_TRACK   = 16;
+constexpr int INCORRECT_TRACK = 17;
+constexpr int STARTUP_TRACK   = 18;
+constexpr int VICTORY_TRACK   = 19;
+
+constexpr int WIN_SCORE = 99;
+constexpr int INITIAL_WINDOW_MS = 3000;
+constexpr int MIN_WINDOW_MS = 700;
+constexpr int SPEEDUP_MS = 100;
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+Adafruit_MPR121 touch;
+HardwareSerial audioSerial(1);
+DFRobotDFPlayerMini player;
+
+bool oledReady = false;
+bool audioReady = false;
+bool touchReady = false;
+
+const int TAP = 0;
+const int SPIN = 1;
+const int SLIDE = 2;
+
+const char* const prompts[] = {"TAP IT", "SPIN IT", "SLIDE IT"};
+const int promptTracks[] = {TAP_TRACK, SPIN_TRACK, SLIDE_TRACK};
+
+bool beginOLED() {
+  const uint8_t addresses[] = {0x3C, 0x3D};
+
+  for (uint8_t address : addresses) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0 &&
+        oled.begin(SSD1306_SWITCHCAPVCC, address, false, false)) {
+      oled.setTextColor(SSD1306_WHITE);
+      oled.setTextWrap(false);
+      return true;
+    }
+  }
+  return false;
+}
+
+void showScreen(const char* title, int score, const char* footer) {
+  Serial.printf("%s | Score: %d | %s\n", title, score, footer);
+
+  if (!oledReady) return;
+
+  oled.clearDisplay();
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print("DJ Bop-It");
+
+  oled.setTextSize(2);
+  oled.setCursor(0, 15);
+  oled.print(title);
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 40);
+  oled.print("Score: ");
+  oled.print(score);
+
+  oled.setCursor(0, 54);
+  oled.print(footer);
+  oled.display();
+}
+
+void playTrack(int track) {
+  if (audioReady) player.playMp3Folder(track);
+}
+
+// Average a few ADC samples so one noisy reading is less influential.
+int readPot(int pin) {
+  int sum = 0;
+  for (int i = 0; i < 4; i++) {
+    sum += analogRead(pin);
+  }
+  return sum / 4;
+}
+
+void waitForStart() {
+  // Require a fresh press, including when restarting after game over.
+  while (digitalRead(START_PIN) == LOW) delay(5);
+
+  while (true) {
+    if (digitalRead(START_PIN) == LOW) {
+      delay(25);
+      if (digitalRead(START_PIN) == LOW) {
+        while (digitalRead(START_PIN) == LOW) delay(5);
+        delay(25);
+        return;
+      }
+    }
+    delay(5);
+  }
+}
+
+void runGame() {
+  int score = 0;
+  int windowMs = INITIAL_WINDOW_MS;
+
+  showScreen("Get ready", score, "Hands off controls");
+  playTrack(STARTUP_TRACK);
+  delay(1000);
+
+  while (score < WIN_SCORE) {
+    int command = esp_random() % 3;
+
+    // Capture positions BEFORE displaying or playing the prompt.
+    // A pad already held must be released and touched again.
+    int slideStart = readPot(SLIDE_PIN);
+    int spinStart = readPot(SPIN_PIN);
+    uint16_t previousPads = touch.touched();
+
+    char footer[22];
+    snprintf(footer, sizeof(footer), "Time: %d ms", windowMs);
+    showScreen(prompts[command], score, footer);
+    playTrack(promptTracks[command]);
+
+    unsigned long roundStart = millis();
+    bool correct = false;
+    int noteTrack = 0;
+
+    while (millis() - roundStart < (unsigned long)windowMs) {
+      uint16_t pads = touch.touched();
+      uint16_t newPads = pads & ~previousPads;
+      previousPads = pads;
+
+      bool tapped = newPads != 0;
+      bool spun = abs(readPot(SPIN_PIN) - spinStart) >= SPIN_THRESHOLD;
+      bool slid = abs(readPot(SLIDE_PIN) - slideStart) >= SLIDE_THRESHOLD;
+
+      if (tapped || spun || slid) {
+        // Moving an extra, incorrect control also counts as a wrong move.
+        correct = (command == TAP   && tapped && !spun && !slid) ||
+                  (command == SPIN  && spun && !tapped && !slid) ||
+                  (command == SLIDE && slid && !tapped && !spun);
+
+        if (!correct) {
+          showScreen("Wrong move", score, "Press START to retry");
+          playTrack(INCORRECT_TRACK);
+          return;
+        }
+
+        if (tapped) {
+          for (int pad = 0; pad < 12; pad++) {
+            if (newPads & (1U << pad)) {
+              noteTrack = pad + 1;
+              Serial.printf("Electrode E%d | Note track %d\n", pad, noteTrack);
+              break;
+            }
+          }
+        }
+        break;
+      }
+
+      delay(5);
+    }
+
+    if (!correct) {
+      showScreen("Time out", score, "Press START to retry");
+      playTrack(INCORRECT_TRACK);
+      return;
+    }
+
+    score++;
+
+    if (score == WIN_SCORE) {
+      showScreen("You win!", score, "Press START to replay");
+      playTrack(VICTORY_TRACK);
+      return;
+    }
+
+    showScreen("Correct!", score, "Next round...");
+    // TAP plays the note that was touched. SPIN and SLIDE play "Correct".
+    playTrack(noteTrack != 0 ? noteTrack : CORRECT_TRACK);
+    delay(650);
+
+    if (windowMs > MIN_WINDOW_MS) windowMs -= SPEEDUP_MS;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(START_PIN, INPUT_PULLUP);
+  analogReadResolution(12);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  oledReady = beginOLED();
+  touchReady = touch.begin(0x5A, &Wire);
+
+  Serial.printf("OLED: %s\n", oledReady ? "ready" : "unavailable");
+  Serial.printf("MPR121: %s\n", touchReady ? "ready" : "unavailable");
+
+  if (!touchReady) {
+    showScreen("Touch err", 0, "Check MPR121 wiring");
+    return;
+  }
+
+  audioSerial.begin(9600, SERIAL_8N1, AUDIO_RX, AUDIO_TX);
+  delay(1500);
+  audioReady = player.begin(audioSerial);
+  if (audioReady) player.volume(10);
+  Serial.printf("DFPlayer: %s\n", audioReady ? "ready" : "unavailable");
+
+  showScreen("Hit START", 0, "Ready to play");
+}
+
+void loop() {
+  if (!touchReady) {
+    delay(100);
+    return;
+  }
+
+  waitForStart();
+  runGame();
+}
