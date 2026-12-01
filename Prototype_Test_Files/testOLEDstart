@@ -1,0 +1,52 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+constexpr int SDA_PIN = 8;
+constexpr int SCL_PIN = 9;
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+bool oledReady = false;
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  const uint8_t addresses[] = {0x3C, 0x3D};
+  for (uint8_t address : addresses) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) {
+      oledReady = oled.begin(SSD1306_SWITCHCAPVCC, address, false, false);
+      if (oledReady) {
+        Serial.print("OLED ready at 0x");
+        Serial.println(address, HEX);
+        oled.setTextColor(SSD1306_WHITE);
+        return;
+      }
+    }
+  }
+
+  Serial.println("OLED setup failed. Check power, SDA, and SCL.");
+}
+
+void loop() {
+  if (oledReady) {
+    oled.clearDisplay();
+
+    oled.setTextSize(1);
+    oled.setCursor(0, 0);
+    oled.print("DJ Bop-It");
+
+    oled.setTextSize(2);
+    oled.setCursor(0, 18);
+    oled.print("OLED works");
+
+    oled.setTextSize(1);
+    oled.setCursor(0, 50);
+    oled.print("Seconds: ");
+    oled.print(millis() / 1000);
+
+    oled.display();
+  }
+  delay(1000);
+}
