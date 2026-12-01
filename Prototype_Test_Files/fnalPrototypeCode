@@ -1,3 +1,4 @@
+
 #include <Arduino.h>
 #include <Wire.h>
 #include <esp_random.h>
@@ -10,8 +11,8 @@
 constexpr int SLIDE_PIN = 4;
 constexpr int SPIN_PIN  = 5;
 constexpr int START_PIN = 6;
-constexpr int SDA_PIN   = 8;
-constexpr int SCL_PIN   = 9;
+constexpr int SDA_PIN   = 36;
+constexpr int SCL_PIN   = 37;
 constexpr int AUDIO_RX  = 10;
 constexpr int AUDIO_TX  = 11;
 
@@ -237,6 +238,10 @@ void loop() {
     delay(100);
     return;
   }
+
+  waitForStart();
+  runGame();
+}
 
   waitForStart();
   runGame();
