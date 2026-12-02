@@ -1,0 +1,349 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>
+#include <DFRobotDFPlayerMini.h>
+#include <esp_random.h>
+
+// ESP32-S3-WROOM-1-N8 on the custom PCB
+constexpr int TOUCH_SDA = 18;
+constexpr int TOUCH_SCL = 8;
+constexpr int OLED_SDA = 36;
+constexpr int OLED_SCL = 37;
+constexpr int START_PIN = 5;
+constexpr int POT_PIN = 6;       // S0, TI1 pin 2
+constexpr int AUDIO_RX = 10;     // J2 AUDIO_IN, from DFPlayer TX
+constexpr int AUDIO_TX = 11;     // J2 AUDIO_OUT, to DFPlayer RX
+
+// Exactly one analog pot is connected to S0.
+// true = rotary pot and SPIN IT; false = slider and SLIDE IT.
+constexpr bool POT_IS_ROTARY = true;
+constexpr int MOVE_THRESHOLD = POT_IS_ROTARY ? 200 : 350;
+
+constexpr uint8_t MPR_ADDR = 0x5A;
+constexpr int PAD_COUNT = 12;
+constexpr int PRESS_THRESHOLD = 10;
+constexpr int RELEASE_THRESHOLD = 5;
+
+const char* const notes[PAD_COUNT] = {
+  "F4", "F#4", "G4", "G#4", "A4", "A#4",
+  "B4", "C5", "C#5", "D5", "D#5", "E5"
+};
+
+TwoWire displayBus(1);
+Adafruit_SSD1306 oled(128, 64, &displayBus, -1, 100000UL, 100000UL);
+HardwareSerial audioSerial(1);
+DFRobotDFPlayerMini player;
+
+bool oledReady = false;
+bool touchReady = false;
+bool held[PAD_COUNT] = {};
+uint8_t consecutive[PAD_COUNT] = {};
+int score = 0;
+
+const char* potPrompt() {
+  return POT_IS_ROTARY ? "SPIN IT" : "SLIDE IT";
+}
+
+void drawScreen(const char* title, const char* detail) {
+  if (!oledReady) return;
+
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextWrap(false);
+  oled.setTextSize(2);
+  oled.setCursor(0, 0);
+  oled.print(title);
+  oled.setTextSize(1);
+  oled.setCursor(0, 28);
+  oled.printf("Score: %d", score);
+  oled.setCursor(0, 47);
+  oled.print(detail);
+  oled.display();
+}
+
+void status(const char* title, const char* detail) {
+  Serial.printf("%s | Score: %d | %s\n", title, score, detail);
+  drawScreen(title, detail);
+}
+
+bool startOLED() {
+  const uint8_t addresses[] = {0x3C, 0x3D};
+  for (uint8_t address : addresses) {
+    displayBus.beginTransmission(address);
+    if (displayBus.endTransmission() != 0) continue;
+
+    // displayBus already uses GPIO36 and GPIO37.
+    if (oled.begin(SSD1306_SWITCHCAPVCC, address, false, false)) {
+      Serial.printf("OLED ready at 0x%02X on GPIO36/37\n", address);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool writeMPR(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readMPR(uint8_t reg, uint8_t* data, size_t count) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPR_ADDR, count) != count) return false;
+
+  for (size_t i = 0; i < count; i++) {
+    data[i] = Wire.read();
+  }
+  return true;
+}
+
+bool startMPR() {
+  Wire.beginTransmission(MPR_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+
+  if (!writeMPR(0x80, 0x63)) return false;
+  delay(10);
+  if (!writeMPR(0x5E, 0x00)) return false;
+
+  const uint8_t filters[][2] = {
+    {0x2B, 0x01}, {0x2C, 0x01}, {0x2D, 0x0E}, {0x2E, 0x00},
+    {0x2F, 0x01}, {0x30, 0x05}, {0x31, 0x01}, {0x32, 0x01},
+    {0x33, 0x00}, {0x34, 0x00}, {0x35, 0x00}
+  };
+
+  for (const auto& setting : filters) {
+    if (!writeMPR(setting[0], setting[1])) return false;
+  }
+
+  for (int pad = 0; pad < PAD_COUNT; pad++) {
+    if (!writeMPR(0x41 + 2 * pad, 12)) return false;
+    if (!writeMPR(0x42 + 2 * pad, 6)) return false;
+    held[pad] = false;
+    consecutive[pad] = 0;
+  }
+
+  if (!writeMPR(0x5B, 0x00)) return false;
+  if (!writeMPR(0x5C, 0x10)) return false;
+  if (!writeMPR(0x5D, 0x20)) return false;
+  if (!writeMPR(0x5E, 0x8C)) return false;
+
+  delay(400);
+  Serial.println("MPR121 ready at 0x5A on GPIO18/8");
+  return true;
+}
+
+// Returns a newly pressed electrode, or -1 if there was no new press.
+int pollPads() {
+  if (!touchReady) return -1;
+
+  uint8_t filtered[2 * PAD_COUNT];
+  uint8_t baseline[PAD_COUNT];
+  if (!readMPR(0x04, filtered, sizeof(filtered)) ||
+      !readMPR(0x1E, baseline, sizeof(baseline))) {
+    touchReady = false;
+    Serial.println("MPR121 read failed");
+    return -1;
+  }
+
+  int newPad = -1;
+  for (int pad = 0; pad < PAD_COUNT; pad++) {
+    int reading = filtered[2 * pad] |
+                  ((filtered[2 * pad + 1] & 0x03) << 8);
+    int delta = (baseline[pad] << 2) - reading;
+
+    bool qualifies = held[pad] ? delta <= RELEASE_THRESHOLD
+                               : delta >= PRESS_THRESHOLD;
+    if (!qualifies) {
+      consecutive[pad] = 0;
+      continue;
+    }
+
+    consecutive[pad]++;
+    if (consecutive[pad] < 2) continue;
+
+    consecutive[pad] = 0;
+    held[pad] = !held[pad];
+    Serial.printf("E%d %s | %s | delta %d\n", pad,
+                  held[pad] ? "PRESSED" : "RELEASED", notes[pad], delta);
+
+    if (held[pad] && newPad < 0) newPad = pad;
+  }
+  return newPad;
+}
+
+int readPot() {
+  int total = 0;
+  for (int i = 0; i < 8; i++) total += analogRead(POT_PIN);
+  return total / 8;
+}
+
+void startAudio() {
+  audioSerial.begin(9600, SERIAL_8N1, AUDIO_RX, AUDIO_TX);
+  delay(1500);
+
+  if (player.begin(audioSerial)) {
+    Serial.println("DFPlayer replied");
+  } else {
+    Serial.println("No DFPlayer reply; trying playback without acknowledgement");
+    player.begin(audioSerial, false, false);
+  }
+  player.volume(15);
+}
+
+void playGame() {
+  score = 0;
+  unsigned long windowMs = 3000;
+  status("Get ready", "Hands off controls");
+  player.playMp3Folder(18);
+  delay(1000);
+
+  while (score < 99) {
+    // Capture the pot position and absorb touches held before the cue.
+    int total = 0;
+    for (int i = 0; i < 12; i++) {
+      pollPads();
+      total += readPot();
+      delay(5);
+    }
+    const int potBase = total / 12;
+
+    const bool tapRound = touchReady && ((esp_random() & 1U) != 0);
+    const char* prompt = tapRound ? "TAP IT" : potPrompt();
+    char detail[24];
+    snprintf(detail, sizeof(detail), "Time left: %lu ms", windowMs);
+    status(prompt, detail);
+    player.playMp3Folder(tapRound ? 13 : (POT_IS_ROTARY ? 14 : 15));
+
+    unsigned long start = millis();
+    unsigned long lastDraw = start;
+    unsigned long movementSince = start;
+    int previousDirection = 0;
+    int movementSamples = 0;
+    bool correct = false;
+    bool retryCue = false;
+    int note = -1;
+
+    while (millis() - start < windowMs) {
+      note = pollPads();
+      if (tapRound && !touchReady) {
+        status("New cue", "Touch unavailable");
+        delay(500);
+        retryCue = true;
+        break;
+      }
+
+      int delta = readPot() - potBase;
+      int direction = 0;
+      if (delta >= MOVE_THRESHOLD) direction = 1;
+      if (delta <= -MOVE_THRESHOLD) direction = -1;
+
+      unsigned long now = millis();
+      unsigned long elapsed = now - start;
+      if (elapsed >= windowMs) break;
+
+      if (direction == 0 || direction != previousDirection) {
+        previousDirection = direction;
+        movementSince = now;
+        movementSamples = 0;
+      }
+      if (direction != 0) movementSamples++;
+
+      bool moved = movementSamples >= 3 && now - movementSince >= 35;
+      bool tapped = note >= 0;
+
+      if (tapped || moved) {
+        Serial.printf("%lu ms | pad=%d | S0 delta=%+d | moved=%d\n",
+                      elapsed, note, delta, moved);
+
+        correct = tapRound ? (tapped && !moved) : (moved && !tapped);
+        if (!correct) {
+          status("Wrong move", "Press START to retry");
+          player.playMp3Folder(17);
+          return;
+        }
+        break;
+      }
+
+      if (oledReady && now - lastDraw >= 250) {
+        snprintf(detail, sizeof(detail), "Time left: %lu ms", windowMs - elapsed);
+        drawScreen(prompt, detail);
+        lastDraw = millis();
+      }
+      delay(8);
+    }
+
+    if (retryCue) continue;
+
+    if (!correct) {
+      status("Time out", "Press START to retry");
+      player.playMp3Folder(17);
+      return;
+    }
+
+    score++;
+    if (score == 99) {
+      status("You win!", "Press START to replay");
+      player.playMp3Folder(19);
+      return;
+    }
+
+    status("Correct!", tapRound ? notes[note] : potPrompt());
+    player.playMp3Folder(tapRound ? note + 1 : 16);
+    delay(1000);
+
+    if (windowMs > 700) windowMs -= 100;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(START_PIN, INPUT_PULLUP);
+  analogReadResolution(12);
+
+  Wire.begin(TOUCH_SDA, TOUCH_SCL, 100000);
+  Wire.setTimeOut(50);
+  displayBus.begin(OLED_SDA, OLED_SCL, 100000);
+  displayBus.setTimeOut(50);
+  delay(400);
+
+  oledReady = startOLED();
+  status("Starting", "Hands off pads");
+  touchReady = startMPR();
+  startAudio();
+
+  Serial.printf("PCB startup | OLED=%s | MPR121=%s\n",
+                oledReady ? "ready" : "missing",
+                touchReady ? "ready" : "missing");
+  Serial.println("Idle: s = read S0, p = play track 13");
+  status("Hit START", touchReady ? "Keyboard ready" : "Analog control only");
+}
+
+void loop() {
+  while (Serial.available() > 0) {
+    int key = Serial.read();
+    if (key == 's') {
+      Serial.printf("S0 GPIO6 = %d\n", readPot());
+    }
+    if (key == 'p') {
+      Serial.println("Requesting TAP IT audio, track 13");
+      player.playMp3Folder(13);
+    }
+  }
+
+  if (digitalRead(START_PIN) == HIGH) {
+    delay(5);
+    return;
+  }
+
+  delay(25);
+  if (digitalRead(START_PIN) == HIGH) return;
+  while (digitalRead(START_PIN) == LOW) delay(5);
+  delay(25);
+
+  if (!oledReady) oledReady = startOLED();
+  if (!touchReady) touchReady = startMPR();
+  playGame();
+}
