@@ -1,0 +1,356 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>
+#include <DFRobotDFPlayerMini.h>
+#include <esp_random.h>
+
+// Change to true once the slider passes the Serial Monitor test.
+constexpr bool ENABLE_SLIDE = false;
+
+constexpr int SLIDE_PIN = 4;
+constexpr int SPIN_PIN  = 5;
+constexpr int START_PIN = 6;
+constexpr int SDA_PIN   = 8;
+constexpr int SCL_PIN   = 9;
+constexpr int AUDIO_RX  = 10;  // ESP32 receives from DFPlayer TX
+constexpr int AUDIO_TX  = 11;  // ESP32 sends to DFPlayer RX
+
+constexpr uint8_t MPR_ADDR = 0x5A;
+constexpr int PAD_COUNT = 12;
+constexpr int PRESS_THRESHOLD = 10;
+constexpr int RELEASE_THRESHOLD = 5;
+constexpr int SPIN_THRESHOLD = 200;
+constexpr int SLIDE_THRESHOLD = 350;
+
+constexpr unsigned long FIRST_ROUND_MS = 3000;
+constexpr unsigned long MIN_ROUND_MS = 700;
+
+const char* const commands[] = {"TAP IT", "SPIN IT", "SLIDE IT"};
+const char* const notes[] = {
+  "F4", "F#4", "G4", "G#4", "A4", "A#4",
+  "B4", "C5", "C#5", "D5", "D#5", "E5"
+};
+
+Adafruit_SSD1306 oled(128, 64, &Wire, -1, 100000UL, 100000UL);
+HardwareSerial audioSerial(1);
+DFRobotDFPlayerMini player;
+
+bool oledReady = false;
+bool touchReady = false;
+bool held[PAD_COUNT] = {};
+uint8_t consecutive[PAD_COUNT] = {};
+int score = 0;
+
+bool responds(uint8_t address) {
+  Wire.beginTransmission(address);
+  return Wire.endTransmission() == 0;
+}
+
+bool startOLED() {
+  const uint8_t addresses[] = {0x3C, 0x3D};
+  for (uint8_t address : addresses) {
+    if (responds(address) &&
+        oled.begin(SSD1306_SWITCHCAPVCC, address, false, false)) {
+      Serial.printf("OLED ready at 0x%02X\n", address);
+      return true;
+    }
+  }
+  Serial.println("OLED unavailable; game messages will appear in Serial");
+  return false;
+}
+
+void drawScreen(const char* title, const char* detail) {
+  if (!oledReady) return;
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+  oled.setTextWrap(false);
+  oled.setTextSize(2);
+  oled.setCursor(0, 0);
+  oled.print(title);
+  oled.setTextSize(1);
+  oled.setCursor(0, 28);
+  oled.printf("Score: %d", score);
+  oled.setCursor(0, 46);
+  oled.print(detail);
+  oled.display();
+}
+
+void status(const char* title, const char* detail) {
+  Serial.printf("%s | Score: %d | %s\n", title, score, detail);
+  drawScreen(title, detail);
+}
+
+bool writeMPR(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readMPR(uint8_t reg, uint8_t* data, size_t count) {
+  Wire.beginTransmission(MPR_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPR_ADDR, count) != count) return false;
+  for (size_t i = 0; i < count; i++) data[i] = Wire.read();
+  return true;
+}
+
+bool startMPR() {
+  if (!responds(MPR_ADDR)) return false;
+  if (!writeMPR(0x80, 0x63)) return false;
+  delay(10);
+  if (!writeMPR(0x5E, 0x00)) return false;
+
+  const uint8_t filters[][2] = {
+    {0x2B, 0x01}, {0x2C, 0x01}, {0x2D, 0x0E}, {0x2E, 0x00},
+    {0x2F, 0x01}, {0x30, 0x05}, {0x31, 0x01}, {0x32, 0x01},
+    {0x33, 0x00}, {0x34, 0x00}, {0x35, 0x00}
+  };
+
+  for (const auto& setting : filters) {
+    if (!writeMPR(setting[0], setting[1])) return false;
+  }
+
+  for (int pad = 0; pad < PAD_COUNT; pad++) {
+    if (!writeMPR(0x41 + 2 * pad, 12)) return false;
+    if (!writeMPR(0x42 + 2 * pad, 6)) return false;
+    held[pad] = false;
+    consecutive[pad] = 0;
+  }
+
+  if (!writeMPR(0x5B, 0x00)) return false;
+  if (!writeMPR(0x5C, 0x10)) return false;
+  if (!writeMPR(0x5D, 0x20)) return false;
+  if (!writeMPR(0x5E, 0x8C)) return false;
+  delay(400);
+  return true;
+}
+
+// Reports a pad only when it changes from released to pressed.
+bool scanPads(int& newPad) {
+  newPad = -1;
+  uint8_t filtered[2 * PAD_COUNT];
+  uint8_t baseline[PAD_COUNT];
+
+  if (!readMPR(0x04, filtered, sizeof(filtered))) return false;
+  if (!readMPR(0x1E, baseline, sizeof(baseline))) return false;
+
+  for (int pad = 0; pad < PAD_COUNT; pad++) {
+    int reading = filtered[2 * pad] |
+                  ((filtered[2 * pad + 1] & 0x03) << 8);
+    int delta = (baseline[pad] << 2) - reading;    bool qualifies = held[pad] ? delta <= RELEASE_THRESHOLD
+                               : delta >= PRESS_THRESHOLD;
+    if (!qualifies) {
+      consecutive[pad] = 0;
+      continue;
+    }
+
+    if (++consecutive[pad] < 2) continue;
+
+    consecutive[pad] = 0;
+    held[pad] = !held[pad];
+    if (held[pad] && newPad < 0) newPad = pad;
+
+    Serial.printf("E%d %s | %s | delta %d\n", pad,
+                  held[pad] ? "PRESSED" : "RELEASED", notes[pad], delta);
+  }
+  return true;
+}
+
+int readPot(int pin) {
+  analogRead(pin);
+  int sum = 0;
+  for (int i = 0; i < 8; i++) sum += analogRead(pin);
+  return sum / 8;
+}
+
+// Movement must persist in the same direction for at least 35 ms.
+struct Movement {
+  int direction = 0;
+  int samples = 0;
+  unsigned long since = 0;
+
+  bool detected(int delta, int threshold, unsigned long now) {
+    int next = 0;
+    if (delta >= threshold) next = 1;
+    if (delta <= -threshold) next = -1;
+
+    if (next != direction || next == 0) {
+      direction = next;
+      samples = 0;
+      since = now;
+    }
+    if (direction == 0) return false;
+
+    samples++;
+    return samples >= 3 && now - since >= 35;
+  }
+};
+
+void startAudio() {
+  audioSerial.begin(9600, SERIAL_8N1, AUDIO_RX, AUDIO_TX);
+  delay(1500);
+  if (player.begin(audioSerial)) {
+    Serial.println("DFPlayer replied");
+  } else {
+    Serial.println("No DFPlayer reply; trying playback without acknowledgement");
+    player.begin(audioSerial, false, false);
+  }
+  player.volume(15);
+}
+
+void playTrack(int track) {
+  player.playMp3Folder(track);
+}
+
+bool touchError() {
+  touchReady = false;
+  status("Touch err", "Check MPR; hit START");
+  return false;
+}
+
+bool runRound(int command, unsigned long windowMs) {
+  int spinSum = 0;
+  int slideSum = 0;
+
+  // Capture the resting position and absorb any pad held before the cue.
+  for (int i = 0; i < 12; i++) {
+    int ignoredPad;
+    if (!scanPads(ignoredPad)) return touchError();
+    spinSum += readPot(SPIN_PIN);
+    if (ENABLE_SLIDE) slideSum += readPot(SLIDE_PIN);
+    delay(5);
+  }
+
+  int spinBase = spinSum / 12;
+  int slideBase = slideSum / 12;
+  Movement spin;
+  Movement slide;
+
+  char detail[24];
+  snprintf(detail, sizeof(detail), "Time left: %lu ms", windowMs);
+  status(commands[command], detail);
+  playTrack(13 + command);  // 13 TAP, 14 SPIN, 15 SLIDE
+
+  unsigned long start = millis();
+  unsigned long lastDraw = start;
+
+  while (millis() - start < windowMs) {
+    int pad;
+    if (!scanPads(pad)) return touchError();
+
+    int spinDelta = readPot(SPIN_PIN) - spinBase;
+    int slideDelta = ENABLE_SLIDE ? readPot(SLIDE_PIN) - slideBase : 0;
+    unsigned long now = millis();
+    unsigned long elapsed = now - start;
+    if (elapsed >= windowMs) break;
+
+    bool tapped = pad >= 0;
+    bool spun = spin.detected(spinDelta, SPIN_THRESHOLD, now);
+    bool slid = ENABLE_SLIDE &&
+                slide.detected(slideDelta, SLIDE_THRESHOLD, now);
+
+    if (tapped || spun || slid) {
+      Serial.printf("%lu ms | pad=%d | spin=%d | slide=%d\n",
+                    elapsed, pad, spun, slid);
+
+      bool correct = (tapped + spun + slid == 1) &&
+                     ((command == 0 && tapped) ||
+                      (command == 1 && spun) ||
+                      (command == 2 && slid));
+
+      if (!correct) {
+        status("Wrong move", "Press START to retry");
+        playTrack(17);
+        return false;
+      }
+
+      score++;
+      if (score == 99) {
+        status("You win!", "Press START to replay");
+        playTrack(19);
+        return false;
+      }
+
+      status("Correct!", tapped ? notes[pad] : commands[command]);
+      playTrack(tapped ? pad + 1 : 16);
+      delay(1000);
+      return true;
+    }
+
+    if (now - lastDraw >= 250) {
+      snprintf(detail, sizeof(detail), "Time left: %lu ms", windowMs - elapsed);
+      drawScreen(commands[command], detail);
+      lastDraw = millis();
+    }
+    delay(8);
+  }
+
+  status("Time out", "Press START to retry");
+  playTrack(17);
+  return false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(START_PIN, INPUT_PULLUP);
+  analogReadResolution(12);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+  delay(400);
+
+  oledReady = startOLED();
+  status("Starting", "Hands off pads");
+  touchReady = startMPR();
+  startAudio();
+
+  Serial.println("Idle tests: p = play TAP IT, s = print slider and rotary");
+  if (touchReady) {
+    status("Hit START", ENABLE_SLIDE ? "TAP / SPIN / SLIDE" : "TAP / SPIN");
+  } else {
+    status("Touch err", "Check MPR; hit START");
+  }
+}
+
+void loop() {
+  while (Serial.available() > 0) {
+    int key = Serial.read();
+    if (key == 'p') {
+      Serial.println("Requesting TAP IT, track 13");
+      playTrack(13);
+    }
+    if (key == 's') {
+      Serial.printf("SLIDE GPIO4=%d | SPIN GPIO5=%d\n",
+                    readPot(SLIDE_PIN), readPot(SPIN_PIN));
+    }
+  }
+
+  if (digitalRead(START_PIN) == HIGH) {
+    delay(5);
+    return;
+  }
+  delay(25);
+  if (digitalRead(START_PIN) == HIGH) return;
+  while (digitalRead(START_PIN) == LOW) delay(5);
+  delay(25);
+
+  if (!touchReady) touchReady = startMPR();
+  if (!touchReady) {
+    touchError();
+    return;
+  }
+
+  score = 0;
+  unsigned long windowMs = FIRST_ROUND_MS;
+  status("Get ready", "Hands off controls");
+  playTrack(18);
+  delay(1000);
+
+  int commandCount = ENABLE_SLIDE ? 3 : 2;
+  while (runRound(esp_random() % commandCount, windowMs)) {
+    if (windowMs > MIN_ROUND_MS) windowMs -= 100;
+  }
+}
